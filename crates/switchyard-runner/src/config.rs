@@ -747,6 +747,35 @@ impl DeploymentConfig {
             }
         }
 
+        for (name, config) in &self.routes {
+            if let AlgorithmSpec::Delegation { delegates, .. } = &config.algorithm {
+                if config.tool_calling == Some(false) {
+                    return Err(RunnerError::configuration(format!(
+                        "delegation route {name} requires tool calling"
+                    )));
+                }
+                for delegate in delegates {
+                    let direct = route_names_by_id
+                        .get(delegate.route.as_str())
+                        .is_some_and(|id| {
+                            matches!(
+                                self.routes[*id].algorithm,
+                                AlgorithmSpec::Passthrough {
+                                    subagents: None,
+                                    ..
+                                }
+                            )
+                        });
+                    if !direct {
+                        return Err(RunnerError::configuration(format!(
+                            "delegation route {name} requires a direct passthrough route with id {}",
+                            delegate.route
+                        )));
+                    }
+                }
+            }
+        }
+
         for (name, target) in &self.targets {
             validate_labels(&target.labels)
                 .map_err(|error| RunnerError::configuration(error.to_string()))?;

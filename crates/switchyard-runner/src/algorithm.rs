@@ -412,6 +412,13 @@ pub enum AlgorithmSpec {
         #[serde(default)]
         subagents: Option<SubagentRouteConfig>,
     },
+    /// Gives an orchestrator a specialist tool executed by the harness.
+    Delegation {
+        /// Target that receives each orchestrator turn.
+        orchestrator_target: String,
+        /// Direct routes available to the harness.
+        delegates: Vec<libsy::Delegate>,
+    },
     /// Asks a judge model which target should serve the request.
     LlmClassifier {
         /// Judge and tier settings, written directly in the route table.
@@ -1195,6 +1202,10 @@ impl AlgorithmSpec {
     pub fn routing_target_names(&self) -> Vec<&str> {
         match self {
             Self::Noop { .. } => Vec::new(),
+            Self::Delegation {
+                orchestrator_target,
+                ..
+            } => vec![orchestrator_target],
             Self::Random { targets, .. } => targets.iter().map(String::as_str).collect(),
             Self::Passthrough {
                 target, subagents, ..
@@ -1346,7 +1357,11 @@ impl AlgorithmSpec {
             Self::Random { targets, .. } | Self::PrefillRouter { targets, .. } => {
                 category_models([(Category::Any, targets.clone())])
             }
-            Self::Passthrough { target, .. } => {
+            Self::Delegation {
+                orchestrator_target: target,
+                ..
+            }
+            | Self::Passthrough { target, .. } => {
                 category_models([(Category::Any, vec![target.clone()])])
             }
             Self::LlmClassifier { config } => {
@@ -1482,6 +1497,7 @@ impl AlgorithmSpec {
             )),
             Self::Noop { .. }
             | Self::Random { .. }
+            | Self::Delegation { .. }
             | Self::Passthrough { .. }
             | Self::LlmClassifier { .. }
             | Self::StageRouter { .. }
@@ -2009,6 +2025,12 @@ fn build_algorithm(
 ) -> AlgorithmResult<Arc<dyn Algorithm>> {
     match config {
         AlgorithmSpec::Noop { .. } => Ok(Arc::new(Noop {})),
+        AlgorithmSpec::Delegation { delegates, .. } => {
+            let algorithm = libsy::Delegation::new(delegates).map_err(|error| {
+                AlgorithmConfigError::new(format!("delegation route {route_name}: {error}"))
+            })?;
+            Ok(Arc::new(algorithm))
+        }
         AlgorithmSpec::Random {
             targets: names,
             weights,

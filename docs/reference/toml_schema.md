@@ -352,6 +352,57 @@ see [Sub-Agent-Aware Routing](../routing_algorithms/subagent_routing.md).
 | `target` | Yes | Target used for parent and harness-maintenance requests. |
 | `subagents` | No | Nested `passthrough` or `llm_classifier` policy used only for delegated sub-agent work. Nested classifiers currently support only `mode = "custom"`. |
 
+### `delegation`
+
+The orchestrator receives a system instruction and a `switchyard_delegate(route, task)`
+function. The harness executes the function. Register a handler without adding a second
+tool definition. Use the same instrumented client to send the task as a fresh user
+message with `model` set to the chosen route ID. Check that ID against the configured
+list before sending. Append the assistant tool call and its matching tool result
+to the history, then call the orchestrator again. Each call reports its own usage.
+
+```toml
+[routes.translate]
+id = "team/translate"
+type = "passthrough"
+target = "weak"
+
+[routes.team]
+id = "team"
+type = "delegation"
+orchestrator_target = "strong"
+
+[[routes.team.delegates]]
+route = "team/translate"
+description = "English to Spanish translation"
+when = "The source text is self-contained."
+reason = "Reduce translation cost."
+review = "material"
+```
+
+Set `orchestrator_target` to a local target name. Add one or more unique delegates.
+
+| Delegate field | Meaning |
+|---|---|
+| `route` | Public ID of a `passthrough` route without a sub-agent policy. |
+| `description` | The specialist's strengths. |
+| `when` | Conditions for sending work to this specialist. |
+| `reason` | Motivation, such as a quality requirement. Defaults to reducing inference cost. |
+| `review` | `material` (default) checks for consequential errors. `verify` requests a detailed check. `preserve` asks the orchestrator to keep the output verbatim and flag concerns separately. |
+
+Review settings guide the model. Enforce exact output in the harness if required.
+The [example harness](../../examples/delegation/harness.py) displays the specialist
+text directly and marks it as visible so the orchestrator can respond briefly.
+
+Use full-history requests. Stored Responses continuations can bypass routing.
+Switchyard skips injection on compaction, restricted tool choices, and requests
+already defining the reserved function. Only send data approved for the specialist.
+
+To try the example, set the upstream URL and model IDs in
+[`routes.toml`](../../examples/delegation/routes.toml). Start
+`switchyard-server --config examples/delegation/routes.toml --port 4000` and run
+`python3 examples/delegation/harness.py "Translate Hello into Spanish using the specialist."`
+
 ### `random`
 
 Splits traffic across targets. See

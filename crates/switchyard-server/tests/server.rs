@@ -167,6 +167,25 @@ async fn upstream_chat(
 ) -> HttpResponse {
     calls.lock().await.push(body.clone());
     let prompt = user_prompt(&body);
+    if prompt == "delegate hello"
+        && body["messages"]
+            .as_array()
+            .and_then(|m| m.last())
+            .is_some_and(|m| m["role"] == "user")
+    {
+        return Json(json!({
+            "id": "chatcmpl-team", "object": "chat.completion", "created": 1, "model": body["model"],
+            "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": null, "tool_calls": [{
+                    "id": "call_1", "type": "function", "function": {
+                        "name": "switchyard_delegate",
+                        "arguments": json!({"route":"team/translate","task":"Translate hello"}).to_string()
+                    }
+                }]
+            }}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        })).into_response();
+    }
     if prompt == "fail" {
         return (
             StatusCode::IM_A_TEAPOT,
@@ -7629,5 +7648,65 @@ efficient_supports_attachments = {enabled}
             );
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn delegation_exposes_each_call_to_the_harness() -> TestResult {
+    let upstream = MockUpstream::start().await?;
+    let config = include_str!("../../../examples/delegation/routes.toml")
+        .replace("http://127.0.0.1:8000/v1", &upstream.base_url);
+    let app = build_switchyard_router(load_test_config(&config)?);
+    let path = "/v1/chat/completions";
+    let mut request = json!({
+        "model":"team", "messages":[{"role":"user","content":"delegate hello"}],
+        "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]
+    });
+    let first = send(&app, "POST", path, Some(request.clone()))
+        .await?
+        .json()?;
+    let assistant = &first["choices"][0]["message"];
+    let call = &assistant["tool_calls"][0];
+    assert_eq!(call["function"]["name"], "switchyard_delegate");
+    assert_eq!(upstream.models().await, ["frontier"]);
+    let args: Value =
+        serde_json::from_str(call["function"]["arguments"].as_str().ok_or("arguments")?)?;
+    assert_eq!(args["route"], "team/translate");
+    let specialist = send(
+        &app,
+        "POST",
+        path,
+        Some(json!({
+            "model":args["route"],"messages":[{"role":"user","content":args["task"]}]
+        })),
+    )
+    .await?
+    .json()?;
+    let history = request["messages"].as_array_mut().ok_or("history")?;
+    history.push(assistant.clone());
+    history.push(json!({"role":"tool","tool_call_id":call["id"],"content":specialist["choices"][0]["message"]["content"]}));
+    let last = send(&app, "POST", path, Some(request)).await?;
+    assert_eq!(last.status, StatusCode::OK);
+    assert_eq!(upstream.models().await, ["frontier", "small", "frontier"]);
+    let calls = upstream.calls.lock().await;
+    for i in [0, 2] {
+        let prompt = calls[i]["messages"][0]["content"]
+            .as_str()
+            .ok_or("prompt")?;
+        assert!(prompt.contains("Reduce the cost of long translations."));
+        assert!(prompt.contains("material errors"));
+        assert_eq!(calls[i]["tools"][0]["function"]["name"], "lookup");
+        assert_eq!(
+            calls[i]["tools"][1]["function"]["parameters"]["properties"]["route"]["enum"],
+            json!(["team/translate"])
+        );
+    }
+    assert!(calls[1].get("tools").is_none());
+    assert_eq!(calls[2]["messages"][2]["tool_calls"][0]["id"], "call_1");
+    assert_eq!(calls[2]["messages"][3]["tool_call_id"], "call_1");
+    drop(calls);
+    let stats = send(&app, "GET", "/v1/stats", None).await?.json()?;
+    assert_eq!(stats["models"]["frontier"]["calls"], 2);
+    assert_eq!(stats["models"]["small"]["calls"], 1);
     Ok(())
 }
