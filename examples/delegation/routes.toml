@@ -12,18 +12,13 @@ llm_client = "local"
 id = "small"
 llm_client = "local"
 
-[routes.translate]
-id = "team/translate"
-type = "passthrough"
-target = "translator"
-
 [routes.team]
 id = "team"
 type = "delegation"
 orchestrator_target = "lead"
 
 [[routes.team.delegates]]
-route = "team/translate"
+target = "translator"
 description = "English to Spanish translation"
 when = "The text is self-contained and uses everyday language."
 reason = "Reduce the cost of long translations."

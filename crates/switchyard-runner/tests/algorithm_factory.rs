@@ -179,18 +179,18 @@ fn invalid_routing_configuration_is_rejected() {
 }
 
 #[test]
-fn delegation_validates_public_routes_and_policy() {
+fn delegation_validates_targets_and_policy() {
     let source = include_str!("../../../examples/delegation/routes.toml");
     for (from, to, expected) in [
         (
-            "route = \"team/translate\"",
-            "route = \"team\"",
-            "direct passthrough",
+            "target = \"translator\"",
+            "target = \"lead\"",
+            "cannot delegate to its orchestrator",
         ),
         (
-            "route = \"team/translate\"",
-            "route = \"translator\"",
-            "direct passthrough",
+            "target = \"translator\"",
+            "target = \"missing\"",
+            "unknown target",
         ),
         ("material", "unknown", "unknown variant"),
         ("English to Spanish translation", " ", "nonempty"),
@@ -210,27 +210,25 @@ async fn delegation_scopes_guidance_and_respects_tool_choice()
     let config = format!(
         r#"{}
 [[routes.team.delegates]]
-route = "team/check"
+target = "check"
 description = "Fact checking"
 when = "Check a citation"
 review = "verify"
 
 [[routes.team.delegates]]
-route = "team/quote"
+target = "quote"
 description = "Quotation"
 when = "Exact wording matters"
 reason = "Preserve the source"
 review = "preserve"
 
-[routes.check]
-id = "team/check"
-type = "passthrough"
-target = "translator"
+[targets.check]
+id = "checker"
+llm_client = "local"
 
-[routes.quote]
-id = "team/quote"
-type = "passthrough"
-target = "translator"
+[targets.quote]
+id = "quoter"
+llm_client = "local"
 "#,
         include_str!("../../../examples/delegation/routes.toml")
     );
@@ -274,8 +272,8 @@ target = "translator"
         repeated.tools[0]
             .function()
             .ok_or("missing tool")?
-            .parameters["properties"]["route"]["enum"],
-        serde_json::json!(["team/translate", "team/check", "team/quote"])
+            .parameters["properties"]["target"]["enum"],
+        serde_json::json!(["translator", "check", "quote"])
     );
     Ok(())
 }

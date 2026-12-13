@@ -1,59 +1,86 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Minimal Chat Completions harness for routes.toml. Requires Python 3.11+."""
+"""Embed Switchyard in a Chat Completions harness. Uses a local model provider."""
 
+import asyncio
 import json
 import sys
-import tomllib
 import urllib.request
 from pathlib import Path
 
-TEAM = tomllib.loads(Path(__file__).with_name("routes.toml").read_text())["routes"]["team"]
-ALLOWED = {delegate["route"] for delegate in TEAM["delegates"]}
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
+
+from switchyard.libsy import AlgorithmFactory, Step
+from switchyard.translation import TranslationEngine
+
+SOURCE = Path(__file__).with_name("routes.toml").read_text()
+CLIENTS = tomllib.loads(SOURCE)["llm_clients"]
+TEAM = AlgorithmFactory.from_toml(SOURCE).build_configured()["team"]
+TARGETS = TEAM.target_models()
+CODEC = TranslationEngine()
 
 
-def complete(route, messages):
-    # In an existing harness, use its instrumented client here for every call.
-    body = json.dumps({"model": route, "messages": messages}).encode()
+def complete(client, body):
+    # Replace this function with the harness's instrumented provider client.
     request = urllib.request.Request(
-        "http://127.0.0.1:4000/v1/chat/completions",
-        data=body,
+        CLIENTS[client]["base_url"].rstrip("/") + "/chat/completions",
+        data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"},
     )
     with urllib.request.urlopen(request, timeout=120) as response:
-        result = json.load(response)
-    print(route, result["model"], result.get("usage"), file=sys.stderr)
-    return result["choices"][0]["message"]
+        return json.load(response)
 
 
-def switchyard_delegate(route, task):
-    if route not in ALLOWED or not isinstance(task, str) or not task.strip():
-        raise ValueError("Invalid specialist route or task")
-    reply = complete(route, [{"role": "user", "content": task}])
+async def switchyard_delegate(call, allowed, target, task):
+    if target not in allowed or not isinstance(task, str) or not task.strip():
+        raise ValueError("Invalid specialist target or task")
+    reply = await call(target, {"messages": [{"role": "user", "content": task}]})
     if reply.get("tool_calls") or not reply.get("content"):
         raise ValueError("Expected specialist text")
-    # This harness shows the work directly, so the lead can give a short review.
-    print(f"[{route}] {reply['content']}")
-    return json.dumps({"route": route, "output": reply["content"], "shown_to_user": True})
+    print(f"[{target}] {reply['content']}")
+    return {"target": target, "output": reply["content"], "shown_to_user": True}
 
 
-def run(prompt):
+async def run(prompt, provider=complete):
+    async def call(target, body):
+        model = TARGETS[target]
+        result = await asyncio.to_thread(provider, model["client"], {**body, "model": model["id"]})
+        print(target, model["id"], result.get("usage"), file=sys.stderr)
+        return result["choices"][0]["message"]
+
     history = [{"role": "user", "content": prompt}]
     for _ in range(4):
-        answer = complete(TEAM["id"], history)
+        request = CODEC.decode_request("openai_chat", {"model": "team", "messages": history})
+        step = await anext(TEAM.run_stream(request["request"]))
+        if not isinstance(step, Step.Done):
+            raise RuntimeError("Delegation should select the lead without a model call")
+        outcome = step.outcome
+        body = CODEC.encode_request("openai_chat", outcome.request)["body"]
+        allowed = next(
+            tool["function"]["parameters"]["properties"]["target"]["enum"]
+            for tool in body["tools"]
+            if tool["function"]["name"] == "switchyard_delegate"
+        )
+        answer = await call(outcome.selected_model_ids[0], body)
         history.append(answer)
         if not answer.get("tool_calls"):
-            print(answer["content"])
-            return
-        for call in answer["tool_calls"]:
-            function = call["function"]
+            return answer["content"]
+        for tool in answer["tool_calls"]:
+            function = tool["function"]
             if function["name"] != "switchyard_delegate":
                 raise ValueError("Unknown tool")
-            output = switchyard_delegate(**json.loads(function["arguments"]))
-            history.append({"role": "tool", "tool_call_id": call["id"], "content": output})
+            args = json.loads(function["arguments"])
+            target, task = args["target"], args["task"]
+            output = await switchyard_delegate(call, allowed, target, task)
+            history.append(
+                {"role": "tool", "tool_call_id": tool["id"], "content": json.dumps(output)}
+            )
     raise RuntimeError("Turn limit reached")
 
 
 if __name__ == "__main__":
-    run(sys.argv[1])
+    print(asyncio.run(run(sys.argv[1])))

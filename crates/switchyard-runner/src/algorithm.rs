@@ -416,7 +416,7 @@ pub enum AlgorithmSpec {
     Delegation {
         /// Target that receives each orchestrator turn.
         orchestrator_target: String,
-        /// Direct routes available to the harness.
+        /// Specialist targets available to the harness.
         delegates: Vec<libsy::Delegate>,
     },
     /// Asks a judge model which target should serve the request.
@@ -1292,6 +1292,10 @@ impl AlgorithmSpec {
     /// a classifier also calls its judge, and that call needs a client too.
     pub fn callable_target_names(&self) -> Vec<&str> {
         let mut names = self.routing_target_names();
+        // The host needs specialist client IDs, but only the orchestrator can answer a turn.
+        if let Self::Delegation { delegates, .. } = self {
+            names.extend(delegates.iter().map(|d| d.target.as_str()));
+        }
         names.extend(self.judge_target_names());
         names
     }
@@ -2025,8 +2029,23 @@ fn build_algorithm(
 ) -> AlgorithmResult<Arc<dyn Algorithm>> {
     match config {
         AlgorithmSpec::Noop { .. } => Ok(Arc::new(Noop {})),
-        AlgorithmSpec::Delegation { delegates, .. } => {
-            let algorithm = libsy::Delegation::new(delegates).map_err(|error| {
+        AlgorithmSpec::Delegation {
+            orchestrator_target,
+            delegates,
+        } => {
+            let lead = resolve_target_model_id(route_name, orchestrator_target, targets)?;
+            let mut delegates = delegates.clone();
+            for delegate in &mut delegates {
+                let target = resolve_target_model_id(route_name, &delegate.target, targets)?;
+                if target == lead {
+                    return Err(AlgorithmConfigError::new(format!(
+                        "delegation route {route_name} cannot delegate to its orchestrator"
+                    )));
+                }
+                // Use the approved binding when target requirements select an alternative.
+                delegate.target = target.to_string();
+            }
+            let algorithm = libsy::Delegation::new(&delegates).map_err(|error| {
                 AlgorithmConfigError::new(format!("delegation route {route_name}: {error}"))
             })?;
             Ok(Arc::new(algorithm))

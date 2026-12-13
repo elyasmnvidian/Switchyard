@@ -354,26 +354,18 @@ see [Sub-Agent-Aware Routing](../routing_algorithms/subagent_routing.md).
 
 ### `delegation`
 
-The orchestrator receives a system instruction and a `switchyard_delegate(route, task)`
-function. The harness executes the function. Register a handler without adding a second
-tool definition. Use the same instrumented client to send the task as a fresh user
-message with `model` set to the chosen route ID. Check that ID against the configured
-list before sending. Append the assistant tool call and its matching tool result
-to the history, then call the orchestrator again. Each call reports its own usage.
+Embed this strategy in a tool-capable harness. Switchyard adds a system instruction
+and a `switchyard_delegate(target, task)` function to the orchestrator's request.
+Both models use existing targets. One team route is enough.
 
 ```toml
-[routes.translate]
-id = "team/translate"
-type = "passthrough"
-target = "weak"
-
 [routes.team]
 id = "team"
 type = "delegation"
 orchestrator_target = "strong"
 
 [[routes.team.delegates]]
-route = "team/translate"
+target = "weak"
 description = "English to Spanish translation"
 when = "The source text is self-contained."
 reason = "Reduce translation cost."
@@ -384,7 +376,7 @@ Set `orchestrator_target` to a local target name. Add one or more unique delegat
 
 | Delegate field | Meaning |
 |---|---|
-| `route` | Public ID of a `passthrough` route without a sub-agent policy. |
+| `target` | Local LLM target name, distinct from the orchestrator. |
 | `description` | The specialist's strengths. |
 | `when` | Conditions for sending work to this specialist. |
 | `reason` | Motivation, such as a quality requirement. Defaults to reducing inference cost. |
@@ -394,14 +386,29 @@ Review settings guide the model. Enforce exact output in the harness if required
 The [example harness](../../examples/delegation/harness.py) displays the specialist
 text directly and marks it as visible so the orchestrator can respond briefly.
 
-Use full-history requests. Stored Responses continuations can bypass routing.
-Switchyard skips injection on compaction, restricted tool choices, and requests
-already defining the reserved function. Only send data approved for the specialist.
+#### Execute delegation in the harness
 
-To try the example, set the upstream URL and model IDs in
-[`routes.toml`](../../examples/delegation/routes.toml). Start
-`switchyard-server --config examples/delegation/routes.toml --port 4000` and run
-`python3 examples/delegation/harness.py "Translate Hello into Spanish using the specialist."`
+1. Build the embedded algorithm with `AlgorithmFactory.build_configured()`. Use
+   `target_models()` to look up each target's client name and provider model ID.
+2. Run the algorithm on each lead turn. Send the prepared request to the selected
+   orchestrator through your instrumented client. Register a handler for the injected
+   tool without adding another definition.
+3. Check the requested target against the tool's enum for this turn. The full lookup
+   can include ineligible alternatives. Call the approved specialist directly with
+   only the task and any required target settings. Record its usage separately.
+4. Append the original tool call and the result with its matching call ID to the
+   harness history. Resume the orchestrator with that history.
+
+Switchyard skips injection on compaction, restricted tool choices, and requests
+already defining the reserved function.
+
+To run the example, install the Python bindings from this checkout and set the
+provider URL and model IDs in [`routes.toml`](../../examples/delegation/routes.toml).
+The example uses an OpenAI-compatible provider without authentication.
+
+```bash
+python3 examples/delegation/harness.py "Translate Hello into Spanish using the specialist."
+```
 
 ### `random`
 
