@@ -392,34 +392,40 @@ text directly and marks it as visible so the orchestrator can respond briefly.
 
 1. Build the embedded algorithm with `AlgorithmFactory.build_configured()`. Use
    `target_models()` to look up each target's client name and provider model ID.
-2. Save the conversation before each lead turn. Run the algorithm and send the
-   prepared request to the selected orchestrator through your instrumented client.
+2. Save the original request before Switchyard adds its instructions and tool.
+   Send the prepared request to the orchestrator through your instrumented client.
    Register a handler for the injected tool without adding another definition.
 3. Check the requested target against the tool's enum for this turn. The full lookup
-   can include ineligible alternatives. Select the user request, visible dialogue
-   and tool results that this target may see. Remove sensitive data first.
-4. Call the specialist directly with that context and a fixed instruction to
-   answer the latest request. Include the optional focus. Record usage separately.
+   can include ineligible alternatives. Only use a specialist authorized to see
+   the original instructions, conversation, tool arguments and outputs.
+4. Send the saved request history directly to the specialist with a fixed
+   instruction to advise the lead in plain text. Include the optional focus.
+   Record usage separately.
 5. Append the original tool call and the result with its matching call ID to the
    harness history. Resume the orchestrator with that history.
 
-Python harnesses can use the same helper for Chat Completions `messages` or
-Responses `input`. Pass the saved history as a list of text messages and tool
-results. Keep the snapshot tied to the lead's call ID until the handler runs.
+Python harnesses can pass the original Chat Completions or Responses body to
+`specialist_request`. Keep that snapshot tied to the lead's call ID. Include
+the full history in the request, since the specialist cannot resolve the lead's
+`previous_response_id`.
 
 ```python
-from switchyard.libsy.delegation import specialist_messages
+from switchyard.libsy.delegation import specialist_request
 
 args = {"target": "weak"}
-approved_history = [{"role": "user", "content": "Translate 'Hello' into Spanish."}]
-messages = specialist_messages(approved_history, focus=args.get("focus"))
+original = {
+    "instructions": "Preserve proper names.",
+    "input": [{"role": "user", "content": "Translate 'Hello, Sam' into Spanish."}],
+}
+body = specialist_request(original, focus=args.get("focus"))
 ```
 
-The helper copies user and assistant text, labels tool results as data, and
-appends the handoff instruction. It skips system and developer messages,
-reasoning, and tool calls. Include any task constraints the specialist needs
-in the user request. If migrating a handler that reads `args["task"]`, replace
-that lookup with the saved context. The tool no longer supplies a task string.
+The helper preserves system and developer instructions, message order, and
+completed tool calls with their arguments, IDs and matching results. It keeps
+the original wire format, including top-level Responses `instructions`. It
+removes reasoning items and appends a short handoff. The specialist sees the
+history without receiving tool definitions or the pending delegation call.
+Supply the specialist's own model ID and client settings when sending `body`.
 
 Switchyard skips injection on compaction, restricted tool choices, and requests
 already defining the reserved function.

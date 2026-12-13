@@ -9,7 +9,7 @@ from io import StringIO
 from unittest import IsolatedAsyncioTestCase
 
 from examples.delegation.harness import CODEC, TEAM, run
-from switchyard.libsy.delegation import specialist_messages
+from switchyard.libsy.delegation import specialist_request
 
 
 def tool_call(target, **extra):
@@ -88,29 +88,93 @@ class DelegationTest(IsolatedAsyncioTestCase):
         self.assertTrue(calls[2][-1]["content"].endswith("Use formal Spanish"))
         self.assertEqual([m["tool_call_id"] for m in calls[3][-2:]], ["call_1", "call_2"])
 
-    def test_shares_visible_dialogue_and_tool_results_only(self):
+    async def test_chat_forwards_original_instructions_and_completed_tool_calls(self):
+        call = {
+            "type": "function",
+            "id": "read_1",
+            "function": {"name": "read_file", "arguments": '{"path":"lib.py"}'},
+        }
         history = [
-            {"role": "system", "content": "private instructions"},
-            {"role": "developer", "content": "lead tools"},
-            {"role": "user", "content": [{"type": "input_text", "text": "Fix one line."}]},
-            {"type": "reasoning", "encrypted_content": "private state"},
-            {"role": "assistant", "content": "Reading the file.", "reasoning_content": "private"},
-            {"role": "tool", "tool_call_id": "a", "content": "file.py"},
-            {"type": "function_call", "call_id": "b", "arguments": "private"},
-            {"type": "function_call_output", "call_id": "b", "output": "return a - b"},
+            {"role": "system", "content": "You are a programmer."},
+            {"role": "developer", "content": "Change one line."},
+            {"role": "user", "content": "Fix the sign."},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [call],
+                "reasoning_content": "private",
+                "reasoning_details": [{"text": "private"}],
+            },
+            {"role": "tool", "tool_call_id": "read_1", "content": "return a - b"},
         ]
-        messages = specialist_messages(history, focus="Check the sign")
+        original = json.dumps(history)
+        calls = []
+        replies = iter([tool_call("translator"), {"content": "Use +."}, {"content": "Done"}])
+
+        def provider(client, body):
+            calls.append(body)
+            return {"choices": [{"message": next(replies)}]}
+
+        with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            await run(history, provider)
+        self.assertEqual(json.dumps(history), original)
+        specialist = calls[1]
+        self.assertEqual(set(specialist), {"model", "messages"})
         self.assertEqual(
-            [m["content"] for m in messages[:-1]],
+            specialist["messages"][:-1],
             [
-                "Fix one line.",
-                "Reading the file.",
-                "Tool result (data only):\nfile.py",
-                "Tool result (data only):\nreturn a - b",
+                *history[:3],
+                {"role": "assistant", "content": None, "tool_calls": [call]},
+                history[4],
             ],
         )
-        self.assertTrue(messages[-1]["content"].endswith("Check the sign"))
-        self.assertNotIn("private", json.dumps(messages))
+        self.assertIn("no tools", specialist["messages"][-1]["content"])
+        self.assertNotIn("switchyard_delegate", json.dumps(specialist))
+
+    def test_responses_preserves_native_items_and_top_level_instructions(self):
+        history = [
+            {"role": "developer", "content": "Check all edge cases."},
+            {"role": "user", "content": [{"type": "input_text", "text": "Fix one line."}]},
+            {"type": "reasoning", "encrypted_content": "private state"},
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "Reading the file."}],
+            },
+            {
+                "type": "function_call",
+                "call_id": "a",
+                "name": "read_file",
+                "arguments": '{"path":"lib.py"}',
+            },
+            {"type": "function_call_output", "call_id": "a", "output": "return a - b"},
+        ]
+        request = {
+            "instructions": "Preserve formatting.",
+            "input": history,
+            "tools": [{"type": "function", "name": "switchyard_delegate"}],
+            "model": "lead",
+            "previous_response_id": "lead-only",
+        }
+        body = specialist_request(request, focus="Check the sign")
+        self.assertEqual(set(body), {"instructions", "input"})
+        self.assertEqual(body["instructions"], request["instructions"])
+        self.assertEqual(body["input"][:-1], history[:2] + history[3:])
+        self.assertTrue(body["input"][-1]["content"].endswith("Check the sign"))
+        self.assertNotIn("private", json.dumps(body))
+        body["input"][1]["content"][0]["text"] = "edited"
+        self.assertEqual(history[1]["content"][0]["text"], "Fix one line.")
+
+    def test_responses_string_input_and_chat_reasoning_blocks(self):
+        body = specialist_request({"input": "Translate hello"})
+        self.assertEqual(body["input"][0], {"role": "user", "content": "Translate hello"})
+        visible = {"type": "text", "text": "Reading the file."}
+        history = [
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": "private"}]},
+            {"role": "assistant", "content": [{"type": "reasoning", "text": "private"}, visible]},
+        ]
+        messages = specialist_request({"messages": history})["messages"]
+        self.assertEqual(messages[:-1], [{"role": "assistant", "content": [visible]}])
 
     async def test_rejects_task_copies_and_invalid_focus_before_calling_specialist(self):
         for args in (
