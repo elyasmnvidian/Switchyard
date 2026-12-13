@@ -15,6 +15,7 @@ else:
     import tomli as tomllib
 
 from switchyard.libsy import AlgorithmFactory, Step
+from switchyard.libsy.delegation import specialist_messages
 from switchyard.translation import TranslationEngine
 
 SOURCE = Path(__file__).with_name("routes.toml").read_text()
@@ -35,10 +36,14 @@ def complete(client, body):
         return json.load(response)
 
 
-async def switchyard_delegate(call, allowed, target, task):
-    if target not in allowed or not isinstance(task, str) or not task.strip():
-        raise ValueError("Invalid specialist target or task")
-    reply = await call(target, {"messages": [{"role": "user", "content": task}]})
+async def switchyard_delegate(call, allowed, history, args):
+    if not isinstance(args, dict) or args.get("target") not in allowed:
+        raise ValueError("Invalid specialist target")
+    if args.keys() - {"target", "focus"} or not isinstance(args.get("focus", ""), str):
+        raise ValueError("Invalid specialist arguments")
+    target = args["target"]
+    messages = specialist_messages(history, focus=args.get("focus"))
+    reply = await call(target, {"messages": messages})
     if reply.get("tool_calls") or not reply.get("content"):
         raise ValueError("Expected specialist text")
     print(f"[{target}] {reply['content']}")
@@ -66,19 +71,20 @@ async def run(prompt, provider=complete):
             if tool["function"]["name"] == "switchyard_delegate"
         )
         answer = await call(outcome.selected_model_ids[0], body)
-        history.append(answer)
         if not answer.get("tool_calls"):
             return answer["content"]
+        # Sibling calls share the same history, without pending calls or partial results.
+        results = []
         for tool in answer["tool_calls"]:
             function = tool["function"]
             if function["name"] != "switchyard_delegate":
                 raise ValueError("Unknown tool")
             args = json.loads(function["arguments"])
-            target, task = args["target"], args["task"]
-            output = await switchyard_delegate(call, allowed, target, task)
-            history.append(
+            output = await switchyard_delegate(call, allowed, history, args)
+            results.append(
                 {"role": "tool", "tool_call_id": tool["id"], "content": json.dumps(output)}
             )
+        history.extend([answer, *results])
     raise RuntimeError("Turn limit reached")
 
 

@@ -355,8 +355,10 @@ see [Sub-Agent-Aware Routing](../routing_algorithms/subagent_routing.md).
 ### `delegation`
 
 Embed this strategy in a tool-capable harness. Switchyard adds a system instruction
-and a `switchyard_delegate(target, task)` function to the orchestrator's request.
-Both models use existing targets. One team route is enough.
+and a `switchyard_delegate` tool to the orchestrator's request. The orchestrator
+can call it with just `{"target": "weak"}`. The harness supplies the existing
+context. To narrow the work, the orchestrator can add a short `focus` hint
+(up to 160 characters). Both models use existing targets. One team route is enough.
 
 ```toml
 [routes.team]
@@ -390,14 +392,34 @@ text directly and marks it as visible so the orchestrator can respond briefly.
 
 1. Build the embedded algorithm with `AlgorithmFactory.build_configured()`. Use
    `target_models()` to look up each target's client name and provider model ID.
-2. Run the algorithm on each lead turn. Send the prepared request to the selected
-   orchestrator through your instrumented client. Register a handler for the injected
-   tool without adding another definition.
+2. Save the conversation before each lead turn. Run the algorithm and send the
+   prepared request to the selected orchestrator through your instrumented client.
+   Register a handler for the injected tool without adding another definition.
 3. Check the requested target against the tool's enum for this turn. The full lookup
-   can include ineligible alternatives. Call the approved specialist directly with
-   only the task and any required target settings. Record its usage separately.
-4. Append the original tool call and the result with its matching call ID to the
+   can include ineligible alternatives. Select the user request, visible dialogue
+   and tool results that this target may see. Remove sensitive data first.
+4. Call the specialist directly with that context and a fixed instruction to
+   answer the latest request. Include the optional focus. Record usage separately.
+5. Append the original tool call and the result with its matching call ID to the
    harness history. Resume the orchestrator with that history.
+
+Python harnesses can use the same helper for Chat Completions `messages` or
+Responses `input`. Pass the saved history as a list of text messages and tool
+results. Keep the snapshot tied to the lead's call ID until the handler runs.
+
+```python
+from switchyard.libsy.delegation import specialist_messages
+
+args = {"target": "weak"}
+approved_history = [{"role": "user", "content": "Translate 'Hello' into Spanish."}]
+messages = specialist_messages(approved_history, focus=args.get("focus"))
+```
+
+The helper copies user and assistant text, labels tool results as data, and
+appends the handoff instruction. It skips system and developer messages,
+reasoning, and tool calls. Include any task constraints the specialist needs
+in the user request. If migrating a handler that reads `args["task"]`, replace
+that lookup with the saved context. The tool no longer supplies a task string.
 
 Switchyard skips injection on compaction, restricted tool choices, and requests
 already defining the reserved function.
