@@ -354,11 +354,11 @@ see [Sub-Agent-Aware Routing](../routing_algorithms/subagent_routing.md).
 
 ### `delegation`
 
-Embed this strategy in a tool-capable harness. Switchyard adds a system instruction
-and a `switchyard_delegate` tool to the orchestrator's request. The orchestrator
-can call it with just `{"target": "weak"}`. The harness supplies the existing
-context. To narrow the work, the orchestrator can add a short `focus` hint
-(up to 160 characters). Both models use existing targets. One team route is enough.
+The lead calls `switchyard_delegate(target, assignment)` to start a specialist
+on a copy of the conversation. Give a short objective, such as "Translate the
+last section and preserve names." The harness supplies the source material from
+history. The specialist can use approved tools across multiple turns and returns
+control with `switchyard_handback(status, summary)`.
 
 ```toml
 [routes.team]
@@ -384,48 +384,49 @@ Set `orchestrator_target` to a local target name. Add one or more unique delegat
 | `reason` | Motivation, such as a quality requirement. Defaults to reducing inference cost. |
 | `review` | `material` (default) checks for consequential errors. `verify` requests a detailed check. `preserve` asks the orchestrator to keep the output verbatim and flag concerns separately. |
 
-Review settings guide the model. Enforce exact output in the harness if required.
-The [example harness](../../examples/delegation/harness.py) displays the specialist
-text directly and marks it as visible so the orchestrator can respond briefly.
+Review settings guide the lead. Enforce exact output in the harness if required.
 
-#### Execute delegation in the harness
+#### Run a specialist
 
-1. Build the embedded algorithm with `AlgorithmFactory.build_configured()`. Use
-   `target_models()` to look up each target's client name and provider model ID.
-2. Save the original request before Switchyard adds its instructions and tool.
-   Send the prepared request to the orchestrator through your instrumented client.
-   Register a handler for the injected tool without adding another definition.
-3. Check the requested target against the tool's enum for this turn. The full lookup
-   can include ineligible alternatives. Only use a specialist authorized to see
-   the original instructions, conversation, tool arguments and outputs.
-4. Send the saved request history directly to the specialist with a fixed
-   instruction to advise the lead in plain text. Include the optional focus.
-   Record usage separately.
-5. Append the original tool call and the result with its matching call ID to the
-   harness history. Resume the orchestrator with that history.
+1. Use `AlgorithmFactory.build_configured()` and `target_models()` to resolve
+   the lead and specialist clients. Save the full history before routing. Check
+   the requested target against this turn's tool enum. Authorize that target to
+   see the instructions, messages, tool arguments and results before sharing them.
+2. Fork the saved history and append the required assignment. Each sibling starts
+   from the same snapshot without pending calls, private reasoning or the lead's
+   routing prompt. Only pass work tools approved for that specialist.
+3. Keep calling the same specialist through the harness's instrumented client.
+   Append its messages, execute work tools and append each matching result.
+   Record usage for every call. A text response alone leaves the specialist active.
+4. End the fork on a sole `switchyard_handback` call with a brief, nonempty
+   `summary` and a `status` of `completed`, `blocked` or `needs_review`. The lead
+   can review completed work, address a blocker or check a flagged result.
+5. Pair every pending lead call with its result first. Append each specialist's
+   new visible turns in delegation order, including tool calls, outputs and a
+   matching handback acknowledgement identifying the target and delegation ID.
+   Resume the lead with the combined history. The shared prefix appears once.
 
-Python harnesses can pass the original Chat Completions or Responses body to
-`specialist_request`. Keep that snapshot tied to the lead's call ID. Include
-the full history in the request, since the specialist cannot resolve the lead's
-`previous_response_id`.
+The [Python example](../../examples/delegation/harness.py) runs this loop for
+Chat Completions. Its `work_tools` argument accepts pairs of Chat function
+definitions and async handlers approved for both models. The specialist gets
+handback instead of delegation. The example displays completed specialist text
+and marks it as visible to the lead. Set `specialist_turn_limit` to enforce a
+per-fork budget. The default has no specialist turn cap. Hitting a limit raises
+an error and never reports success.
+
+The Python helper prepares the initial request for either Chat or Responses.
+Supply the full history because a provider's `previous_response_id` cannot
+reconstruct the lead's conversation on a different model.
 
 ```python
 from switchyard.libsy.delegation import specialist_request
 
-args = {"target": "weak"}
 original = {
     "instructions": "Preserve proper names.",
     "input": [{"role": "user", "content": "Translate 'Hello, Sam' into Spanish."}],
 }
-body = specialist_request(original, focus=args.get("focus"))
+body = specialist_request(original, assignment="Translate the greeting.")
 ```
-
-The helper preserves system and developer instructions, message order, and
-completed tool calls with their arguments, IDs and matching results. It keeps
-the original wire format, including top-level Responses `instructions`. It
-removes reasoning items and appends a short handoff. The specialist sees the
-history without receiving tool definitions or the pending delegation call.
-Supply the specialist's own model ID and client settings when sending `body`.
 
 Switchyard skips injection on compaction, restricted tool choices, and requests
 already defining the reserved function.

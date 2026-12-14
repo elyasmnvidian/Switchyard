@@ -1,27 +1,54 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Forward the original conversation to a specialist with a fixed handoff."""
+"""Fork a conversation for a specialist and validate its explicit handback."""
 
 from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from typing import Any
 
 _REASONING_TYPES = {"reasoning", "thinking", "redacted_thinking", "reasoning_text"}
+HANDBACK = "switchyard_handback"
+_STATUSES = ("completed", "blocked", "needs_review")
 _HANDOFF = (
-    "You are advising the lead on the user's latest request. Use the instructions, "
-    "conversation and tool results above. You have no tools. Give the lead a concise "
-    "answer in plain text and leave any actions to the lead."
+    "You are the specialist. Work on the assignment below using the shared history "
+    "and the tools available to you. Put the work itself in your messages or tool actions. "
+    "When finished, blocked, or ready for review, call switchyard_handback alone. "
+    "Plain text does not return control. Briefly summarize the outcome and any issues. "
+    "The lead receives all your turns, so do not repeat the work in the summary."
 )
 
 
-def specialist_messages(
-    history: Iterable[Mapping[str, Any]], *, focus: str | None = None
-) -> list[dict[str, Any]]:
-    """Copy the pre-routing history in its original Chat or Responses format."""
-    if focus is not None and (not isinstance(focus, str) or not focus.strip() or len(focus) > 160):
-        raise ValueError("Expected a focus of 1 to 160 characters")
+def _handback_tool() -> dict[str, Any]:
+    return {
+        "name": HANDBACK,
+        "description": "Return control to the lead with a short outcome or blocker.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "status": {"type": "string", "enum": list(_STATUSES)},
+                "summary": {"type": "string", "minLength": 1},
+            },
+            "required": ["status", "summary"],
+            "additionalProperties": False,
+        },
+    }
 
+
+def validate_handback(args: Any) -> None:
+    """Check the decoded handback before ending the specialist loop."""
+    if not (
+        isinstance(args, dict)
+        and args.keys() == {"status", "summary"}
+        and args["status"] in _STATUSES
+        and isinstance(args["summary"], str)
+        and args["summary"].strip()
+    ):
+        raise ValueError("Invalid handback status or summary")
+
+
+def visible_history(history: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Copy visible turns across model boundaries without forwarding private reasoning."""
     messages = []
     for item in history:
         if item.get("type") in _REASONING_TYPES:
@@ -46,23 +73,51 @@ def specialist_messages(
                 continue
         messages.append(message)
 
-    instruction = _HANDOFF if focus is None else f"{_HANDOFF}\nFocus: {focus}"
-    messages.append({"role": "user", "content": instruction})
     return messages
 
 
-def specialist_request(request: Mapping[str, Any], *, focus: str | None = None) -> dict[str, Any]:
-    """Build a tool-free request from the original Chat or Responses body.
+def specialist_messages(
+    history: Iterable[Mapping[str, Any]], *, assignment: str
+) -> list[dict[str, Any]]:
+    """Append the lead's objective to a copy of the pre-routing history."""
+    if not isinstance(assignment, str) or not assignment.strip():
+        raise ValueError("Expected a nonempty assignment")
+    messages = visible_history(history)
+    messages.append({"role": "user", "content": f"{_HANDOFF}\nAssignment: {assignment}"})
+    return messages
 
-    Use the snapshot taken before Switchyard adds its routing instructions.
-    The harness selects the specialist model and supplies its client settings.
+
+def specialist_request(
+    request: Mapping[str, Any],
+    *,
+    assignment: str,
+    tools: Iterable[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
+    """Fork a Chat or Responses request with explicitly authorized tools plus handback.
+
+    Pass the full snapshot from before routing. The host supplies work tools in
+    the same wire format and selects the specialist's own client and settings.
     """
-    if "messages" in request:
-        return {"messages": specialist_messages(request["messages"], focus=focus)}
-    history = request["input"]
+    chat = "messages" in request
+    key = "messages" if chat else "input"
+    history = request[key]
     if isinstance(history, str):
         history = [{"role": "user", "content": history}]
-    body: dict[str, Any] = {"input": specialist_messages(history, focus=focus)}
-    if "instructions" in request:
+    definitions = []
+    for tool in tools:
+        definition = tool.get("function") if chat else tool
+        if tool.get("type") != "function" or not definition or not definition.get("name"):
+            raise ValueError("Expected a function tool in the request format")
+        if definition["name"] not in {"switchyard_delegate", HANDBACK}:
+            definitions.append(deepcopy(dict(tool)))
+    handback = _handback_tool()
+    definitions.append(
+        {"type": "function", "function": handback} if chat else {"type": "function", **handback}
+    )
+    body: dict[str, Any] = {
+        key: specialist_messages(history, assignment=assignment),
+        "tools": definitions,
+    }
+    if not chat and "instructions" in request:
         body["instructions"] = request["instructions"]
     return body

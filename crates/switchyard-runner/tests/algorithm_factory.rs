@@ -268,12 +268,15 @@ llm_client = "local"
     assert!(prompt.contains("Verify correctness"));
     assert!(prompt.contains("Preserve the source"));
     assert!(prompt.contains("verbatim"));
-    assert!(prompt.contains("Pass just the target"));
+    assert!(prompt.contains("switchyard_handback"));
     let tool = repeated.tools[0].function().ok_or("missing tool")?;
     assert_eq!(tool.strict, Some(false));
-    assert_eq!(tool.parameters["required"], serde_json::json!(["target"]));
+    assert_eq!(
+        tool.parameters["required"],
+        serde_json::json!(["target", "assignment"])
+    );
     assert!(tool.parameters["properties"].get("task").is_none());
-    assert_eq!(tool.parameters["properties"]["focus"]["maxLength"], 160);
+    assert!(tool.parameters["properties"].get("focus").is_none());
     assert_eq!(
         tool.parameters["properties"]["target"]["enum"],
         serde_json::json!(["translator", "check", "quote"])
