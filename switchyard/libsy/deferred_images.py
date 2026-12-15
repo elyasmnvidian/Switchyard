@@ -74,22 +74,22 @@ class DeferredImages:
         return self._view(history, self._attached) if self._attached else history
 
     def forward(
-        self, history: list[dict[str, Any]], args: dict[str, Any], targets: list[str]
+        self, history: list[dict[str, Any]], args: dict[str, Any], image_target: str
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         """Translate forward_image into a private history and switchyard_delegate arguments."""
         ids = self._select(args)
-        if args.get("target") not in targets or args.keys() - {"target", "image_ids", "assignment"}:
+        if args.keys() - {"image_ids", "assignment"}:
             raise ValueError("Invalid image forwarding arguments")
         return self._view(history, ids), {
-            "target": args["target"],
+            "target": image_target,
             "assignment": args.get(
                 "assignment", "Fulfill the user's request for the attached images."
             ),
             "inherit_trajectory": False,
         }
 
-    def tools(self, targets: list[str], *, chat: bool = True) -> list[dict[str, Any]]:
-        """Build lead-only tools for this turn's approved vision targets."""
+    def tools(self, *, chat: bool = True) -> list[dict[str, Any]]:
+        """Offer the lead image actions without exposing a model choice."""
         if not self._images:
             return []
         ids = {
@@ -112,34 +112,29 @@ class DeferredImages:
                     "additionalProperties": False,
                 },
                 "strict": False,
-            }
-        ]
-        if targets:
-            tools.append(
-                {
-                    "name": "forward_image",
-                    "description": (
-                        "Send selected user images to a vision specialist for a self-contained "
-                        "result. Prefer this for routine extraction to save context. "
-                        "Ordinary delegation omits images."
-                    ),
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "target": {"type": "string", "enum": targets},
-                            "image_ids": ids,
-                            "assignment": {
-                                "type": "string",
-                                "minLength": 1,
-                                "description": "Optional objective. Defaults to the user's request.",
-                            },
+            },
+            {
+                "name": "forward_image",
+                "description": (
+                    "Use the configured vision specialist for simple image work such as "
+                    "transcription, description or extraction. You receive only its result. "
+                    "Ordinary delegation omits images."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "image_ids": ids,
+                        "assignment": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "Optional objective. Defaults to the user's request.",
                         },
-                        "required": ["target"],
-                        "additionalProperties": False,
                     },
-                    "strict": False,
-                }
-            )
+                    "additionalProperties": False,
+                },
+                "strict": False,
+            },
+        ]
         if chat:
             return [{"type": "function", "function": tool} for tool in tools]
         return [{"type": "function", **tool} for tool in tools]

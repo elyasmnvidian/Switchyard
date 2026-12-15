@@ -26,7 +26,8 @@ from switchyard.libsy.delegation import (
 from switchyard.translation import TranslationEngine
 
 SOURCE = Path(__file__).with_name("routes.toml").read_text()
-CLIENTS = tomllib.loads(SOURCE)["llm_clients"]
+CONFIG = tomllib.loads(SOURCE)
+CLIENTS = CONFIG["llm_clients"]
 TEAM = AlgorithmFactory.from_toml(SOURCE).build_configured()["team"]
 TARGETS = TEAM.target_models()
 CODEC = TranslationEngine()
@@ -127,15 +128,11 @@ def merge_forks(history, answer, results, forks):
     return merged
 
 
-async def run(
-    prompt, provider=complete, *, work_tools=(), specialist_turn_limit=None, image_targets=()
-):
+async def run(prompt, provider=complete, *, work_tools=(), specialist_turn_limit=None):
     """Supply (Chat function definition, async handler) pairs approved for both models."""
-    if isinstance(image_targets, str):
-        raise ValueError("Pass image targets as a collection of target names")
-    image_targets = set(image_targets)
+    defer_images = "image_target" in CONFIG["routes"]["team"]
     reserved = {"switchyard_delegate", HANDBACK}
-    if image_targets:
+    if defer_images:
         reserved.update({"forward_image", "attach_image"})
     definitions, handlers = [], {}
     for definition, handler in work_tools:
@@ -152,7 +149,7 @@ async def run(
         return result["choices"][0]["message"]
 
     history = [{"role": "user", "content": prompt}] if isinstance(prompt, str) else list(prompt)
-    images = DeferredImages(history) if image_targets else None
+    images = DeferredImages(history) if defer_images else None
     if images:
         history = images.history
     for _ in range(4):
@@ -174,9 +171,10 @@ async def run(
             for tool in body["tools"]
             if tool["function"]["name"] == "switchyard_delegate"
         )
-        vision = [target for target in allowed if target in image_targets]
         if images:
-            body["tools"].extend(images.tools(vision))
+            # Eligibility rules can replace the configured target on this turn.
+            image_target = outcome.metadata.evidence["image_target"]
+            body["tools"].extend(images.tools())
         answer = await call(outcome.selected_model_ids[0], body)
         if not answer.get("tool_calls"):
             return answer["content"]
@@ -186,12 +184,16 @@ async def run(
             function = tool["function"]
             name = function["name"]
             source = original
+            destinations = allowed
             if images and name == "attach_image":
                 ids = images.attach(json.loads(function["arguments"]))
                 results.append(tool_result(tool, {"attached": ids}))
                 continue
             if images and name == "forward_image":
-                messages, args = images.forward(history, json.loads(function["arguments"]), vision)
+                messages, args = images.forward(
+                    history, json.loads(function["arguments"]), image_target
+                )
+                destinations = [image_target]
                 source = {**original, "messages": messages}
             elif name == "switchyard_delegate":
                 args = json.loads(function["arguments"])
@@ -199,7 +201,7 @@ async def run(
                 results.append(await execute_work(tool, handlers))
                 continue
             receipt, trajectory = await switchyard_delegate(
-                call, allowed, source, args, handlers, specialist_turn_limit
+                call, destinations, source, args, handlers, specialist_turn_limit
             )
             results.append(tool_result(tool, receipt))
             if args.get("inherit_trajectory", True):

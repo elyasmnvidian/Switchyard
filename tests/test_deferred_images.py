@@ -8,6 +8,7 @@ from copy import deepcopy
 
 import pytest
 
+from examples.delegation import harness
 from examples.delegation.harness import run
 from switchyard.libsy.deferred_images import DeferredImages
 from switchyard.libsy.delegation import specialist_request
@@ -54,22 +55,31 @@ def images(body):
 async def test_forward_then_inspect_one_image(capsys):
     prompt = deepcopy(HISTORY)
     calls, provider = record(
-        {"tool_calls": [call("forward_image", "f", target="translator")]},
+        {"tool_calls": [call("forward_image", "f")]},
         {"content": "internal draft"},
         handback("img_1: Pare. Check img_2.", "needs_review"),
         {"tool_calls": [call("attach_image", "a", image_ids=["img_2"])]},
         {"content": "Pare. Salida."},
     )
-    result = await run(prompt, provider, image_targets=["translator", "unknown"])
+    result = await run(prompt, provider)
     assert result == "Pare. Salida."
     assert prompt == HISTORY
     assert not capsys.readouterr().out
     first, specialist, _, resumed, final = calls
-    assert [c["model"] for c in calls] == ["frontier", "small", "small", "frontier", "frontier"]
+    assert [c["model"] for c in calls] == [
+        "frontier",
+        "small-vision",
+        "small-vision",
+        "frontier",
+        "frontier",
+    ]
     assert "img_1" in json.dumps(first["messages"])
     assert TEXT["text"] in json.dumps(first["messages"])
     tools = {tool["function"]["name"]: tool["function"] for tool in first["tools"]}
-    assert tools["forward_image"]["parameters"]["properties"]["target"]["enum"] == ["translator"]
+    assert set(tools["forward_image"]["parameters"]["properties"]) == {"image_ids", "assignment"}
+    assert tools["switchyard_delegate"]["parameters"]["properties"]["target"]["enum"] == [
+        "translator"
+    ]
     assert "attach_image" in tools
     for body in (first, resumed):
         for image in (FIRST, SECOND):
@@ -93,7 +103,6 @@ async def test_siblings_and_later_delegates_only_receive_selected_images():
                 call(
                     "forward_image",
                     "f",
-                    target="translator",
                     image_ids=["img_1"],
                     assignment="Read sign A",
                 ),
@@ -108,8 +117,9 @@ async def test_siblings_and_later_delegates_only_receive_selected_images():
         handback("OK"),
         {"content": "Done"},
     )
-    await run(HISTORY, provider, image_targets=["translator"])
+    await run(HISTORY, provider)
     assert list(map(images, calls)) == [[], [FIRST], [SECOND], [], [SECOND]]
+    assert [calls[i]["model"] for i in (1, 3)] == ["small-vision", "small"]
     assert calls[1]["messages"][-1]["content"].endswith("Read sign A")
     assert [m["tool_call_id"] for m in calls[2]["messages"][-2:]] == ["a", "f"]
     assert all(image["image_url"]["url"] not in json.dumps(calls[3]) for image in (FIRST, SECOND))
@@ -122,29 +132,38 @@ async def test_default_scope_excludes_prior_attachments():
         {"role": "user", "content": [TEXT, SECOND]},
     ]
     calls, provider = record({"tool_calls": [call("attach_image", "a")]}, {"content": "Done"})
-    await run(prompt, provider, image_targets=["translator"])
+    await run(prompt, provider)
     assert list(map(images, calls)) == [[], [SECOND]]
     assert FIRST["image_url"]["url"] not in json.dumps(calls)
 
 
-async def test_disabled_and_text_only_requests_keep_their_original_tools():
-    for prompt, targets, expected in [
-        (HISTORY, (), [FIRST, SECOND]),
-        ("Hello", ["translator"], []),
-    ]:
-        calls, provider = record({"content": "Done"})
-        await run(prompt, provider, image_targets=targets)
-        assert images(calls[0]) == expected
-        assert [t["function"]["name"] for t in calls[0]["tools"]] == ["switchyard_delegate"]
+async def test_text_only_requests_keep_their_original_tools():
+    calls, provider = record({"content": "Done"})
+    await run("Hello", provider)
+    assert [t["function"]["name"] for t in calls[0]["tools"]] == ["switchyard_delegate"]
+
+
+async def test_omitting_image_target_preserves_direct_input(monkeypatch):
+    source = harness.SOURCE.replace('image_target = "vision"', "")
+    team = harness.AlgorithmFactory.from_toml(source).build_configured()["team"]
+    monkeypatch.setattr(harness, "CONFIG", harness.tomllib.loads(source))
+    monkeypatch.setattr(harness, "TEAM", team)
+    calls, provider = record({"content": "Done"})
+    await run(HISTORY, provider)
+    assert images(calls[0]) == [FIRST, SECOND]
+    assert [t["function"]["name"] for t in calls[0]["tools"]] == ["switchyard_delegate"]
 
 
 @pytest.mark.parametrize(
     "tool",
     [
         call("forward_image", "f", target="lead"),
-        call("forward_image", "f", target="translator", inherit_trajectory=True),
-        call("forward_image", "f", target="translator", assignment=" "),
-        call("forward_image", "f", target="translator", image_ids=["img_1", "img_3"]),
+        call("forward_image", "f", target="translator"),
+        call("forward_image", "f", target="vision"),
+        call("switchyard_delegate", "d", target="vision", assignment="Read this"),
+        call("forward_image", "f", inherit_trajectory=True),
+        call("forward_image", "f", assignment=" "),
+        call("forward_image", "f", image_ids=["img_1", "img_3"]),
         call("attach_image", "a", image_ids=[]),
         call("attach_image", "a", image_ids=None),
         call("attach_image", "a", image_ids=["img_1", "img_1"]),
@@ -155,7 +174,7 @@ async def test_disabled_and_text_only_requests_keep_their_original_tools():
 async def test_invalid_calls_never_send_an_image(tool):
     calls, provider = record({"tool_calls": [tool]})
     with pytest.raises(ValueError):
-        await run(HISTORY, provider, image_targets=["translator"])
+        await run(HISTORY, provider)
     assert list(map(images, calls)) == [[]]
 
 
@@ -165,7 +184,7 @@ def test_responses_preserves_native_parts_and_ignores_user_written_placeholders(
     history = [{"role": "user", "content": [text, image]}]
     store = DeferredImages(history)
     assert "file_secret" not in json.dumps(store.history)
-    assert [tool["name"] for tool in store.tools([], chat=False)] == ["attach_image"]
+    assert [tool["name"] for tool in store.tools(chat=False)] == ["attach_image", "forward_image"]
     store.attach({})
     visible = store.lead_view(store.history)
     fork = specialist_request({"input": visible}, assignment="Translate", inherit_trajectory=False)
@@ -183,21 +202,10 @@ async def test_batch_of_one_hundred_images_only_escalates_three():
         for i in range(100)
     ]
     calls, provider = record(
-        {"tool_calls": [call("forward_image", "f", target="translator")]},
+        {"tool_calls": [call("forward_image", "f")]},
         handback("Check img_2, img_30 and img_100.", "needs_review"),
         {"tool_calls": [call("attach_image", "a", image_ids=["img_100", "img_2", "img_30"])]},
         {"content": "Done"},
     )
-    await run([{"role": "user", "content": [TEXT, *batch]}], provider, image_targets=["translator"])
+    await run([{"role": "user", "content": [TEXT, *batch]}], provider)
     assert list(map(images, calls)) == [[], batch, [], [batch[1], batch[29], batch[99]]]
-
-
-async def test_ordinary_delegate_cannot_receive_images_outside_the_vision_allowlist():
-    calls, provider = record({"tool_calls": [call("forward_image", "f", target="translator")]})
-    with pytest.raises(ValueError, match="forwarding"):
-        await run(HISTORY, provider, image_targets=["other"])
-    assert [t["function"]["name"] for t in calls[0]["tools"]] == [
-        "switchyard_delegate",
-        "attach_image",
-    ]
-    assert list(map(images, calls)) == [[]]
