@@ -57,6 +57,7 @@ class DelegationTest(IsolatedAsyncioTestCase):
         self.assertEqual(output.getvalue().strip(), "[translator] Hola")
         schema = calls[0][1]["tools"][0]["function"]["parameters"]
         self.assertEqual(schema["required"], ["target", "assignment"])
+        self.assertIs(schema["properties"]["inherit_trajectory"]["default"], True)
         self.assertNotIn("task", schema["properties"])
         specialist = calls[1][1]
         self.assertEqual(set(specialist), {"model", "messages", "tools"})
@@ -85,6 +86,67 @@ class DelegationTest(IsolatedAsyncioTestCase):
         self.assertEqual(tool["name"], "switchyard_delegate")
         self.assertEqual(tool["parameters"]["required"], ["target", "assignment"])
         self.assertIs(tool["strict"], False)
+        self.assertEqual(tool["parameters"]["properties"]["inherit_trajectory"]["type"], "boolean")
+        fork = specialist_request(body, assignment="Translate", inherit_trajectory=False)
+        self.assertIn("complete result", fork["input"][-1]["content"])
+
+    async def test_siblings_can_return_different_amounts_of_history(self):
+        answer = tool_call(
+            "switchyard_delegate",
+            "first",
+            target="translator",
+            assignment="Look up the greeting",
+            inherit_trajectory=False,
+        )
+        second = tool_call(
+            "switchyard_delegate",
+            "second",
+            target="translator",
+            assignment="Check the greeting",
+            inherit_trajectory=True,
+        )
+        answer["tool_calls"].extend(second["tool_calls"])
+        replies = iter(
+            [
+                answer,
+                tool_call("lookup", "lookup_id"),
+                {"content": "unreviewed draft"},
+                handback(summary="Hola"),
+                handback("blocked", "Need a name"),
+                {"content": "Done"},
+            ]
+        )
+        calls = []
+
+        def provider(client, body):
+            calls.append(body)
+            return {"choices": [{"message": next(replies)}]}
+
+        async def lookup():
+            return "raw lookup result"
+
+        definition = {"type": "function", "function": {"name": "lookup", "parameters": {}}}
+        with redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()):
+            await run("Translate hello", provider, work_tools=[(definition, lookup)])
+        self.assertFalse(output.getvalue())
+        self.assertIn("complete result", calls[1]["messages"][-1]["content"])
+        self.assertIn("raw lookup result", calls[2]["messages"][-1]["content"])
+        self.assertEqual(calls[1]["messages"][:-1], calls[4]["messages"][:-1])
+        history = calls[-1]["messages"]
+        self.assertEqual([m["tool_call_id"] for m in history[-4:-2]], ["first", "second"])
+        self.assertEqual(
+            json.loads(history[-4]["content"]),
+            {
+                "target": "translator",
+                "status": "completed",
+                "summary": "Hola",
+                "shown_to_user": False,
+            },
+        )
+        self.assertNotIn("unreviewed draft", json.dumps(history))
+        self.assertNotIn("raw lookup result", json.dumps(history))
+        self.assertIn("Need a name", history[-2]["tool_calls"][0]["function"]["arguments"])
+        self.assertEqual(json.loads(history[-1]["content"])["delegation_id"], "second")
 
     async def test_sibling_calls_share_the_original_context(self):
         answer = delegate()
@@ -282,7 +344,15 @@ class DelegationTest(IsolatedAsyncioTestCase):
         self.assertEqual(calls, ["frontier"] + ["small"] * 5)
 
     async def test_rejects_invalid_delegation(self):
-        for args in ({}, {"focus": "hint"}, {"assignment": " "}, {"assignment": None}):
+        for args in (
+            {},
+            {"focus": "hint"},
+            {"assignment": " "},
+            {"assignment": None},
+            {"assignment": "Translate", "inherit_trajectory": "false"},
+            {"assignment": "Translate", "inherit_trajectory": 0},
+            {"assignment": "Translate", "inherit_trajectory": None},
+        ):
 
             def provider(client, body, args=args):
                 self.assertEqual(body["model"], "frontier")

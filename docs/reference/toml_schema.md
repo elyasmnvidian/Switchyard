@@ -360,6 +360,12 @@ last section and preserve names." The harness supplies the source material from
 history. The specialist can use approved tools across multiple turns and returns
 control with `switchyard_handback(status, summary)`.
 
+By default the lead inherits the specialist's visible turns. For a self-contained
+result, call `switchyard_delegate(target, assignment, inherit_trajectory=false)`.
+The specialist still sees the same history and can use the same tools. Only its
+status and summary return to the lead. The summary must include the full result
+or blocker. This choice applies to one call and leaves `review` unchanged.
+
 ```toml
 [routes.team]
 id = "team"
@@ -398,10 +404,12 @@ Review settings guide the lead. Enforce exact output in the harness if required.
 3. Keep calling the same specialist through the harness's instrumented client.
    Append its messages, execute work tools and append each matching result.
    Record usage for every call. A text response alone leaves the specialist active.
-4. End the fork on a sole `switchyard_handback` call with a brief, nonempty
+4. End the fork on a sole `switchyard_handback` call with a nonempty
    `summary` and a `status` of `completed`, `blocked` or `needs_review`. The lead
    can review completed work, address a blocker or check a flagged result.
-5. Pair every pending lead call with its result first. Append each specialist's
+5. Pair every pending lead call with its result first. For calls with
+   `inherit_trajectory=false`, put the status and summary in that result and
+   skip the fork when merging. For all other calls, append the specialist's
    new visible turns in delegation order, including tool calls, outputs and a
    matching handback acknowledgement identifying the target and delegation ID.
    Resume the lead with the combined history. The shared prefix appears once.
@@ -409,7 +417,7 @@ Review settings guide the lead. Enforce exact output in the harness if required.
 The [Python example](../../examples/delegation/harness.py) runs this loop for
 Chat Completions. Its `work_tools` argument accepts pairs of Chat function
 definitions and async handlers approved for both models. The specialist gets
-handback instead of delegation. The example displays completed specialist text
+handback instead of delegation. The example displays completed text from inherited forks
 and marks it as visible to the lead. Set `specialist_turn_limit` to enforce a
 per-fork budget. The default has no specialist turn cap. Hitting a limit raises
 an error and never reports success.

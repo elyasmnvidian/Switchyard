@@ -12,17 +12,20 @@ HANDBACK = "switchyard_handback"
 _STATUSES = ("completed", "blocked", "needs_review")
 _HANDOFF = (
     "You are the specialist. Work on the assignment below using the shared history "
-    "and the tools available to you. Put the work itself in your messages or tool actions. "
+    "and the tools available to you. "
     "When finished, blocked, or ready for review, call switchyard_handback alone. "
-    "Plain text does not return control. Briefly summarize the outcome and any issues. "
-    "The lead receives all your turns, so do not repeat the work in the summary."
+    "Plain text does not return control."
 )
 
 
-def _handback_tool() -> dict[str, Any]:
+def _handback_tool(inherit_trajectory: bool) -> dict[str, Any]:
     return {
         "name": HANDBACK,
-        "description": "Return control to the lead with a short outcome or blocker.",
+        "description": (
+            "Return control to the lead with a short outcome or blocker."
+            if inherit_trajectory
+            else "Return the complete result or blocker to the lead in summary."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
@@ -77,13 +80,22 @@ def visible_history(history: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]
 
 
 def specialist_messages(
-    history: Iterable[Mapping[str, Any]], *, assignment: str
+    history: Iterable[Mapping[str, Any]], *, assignment: str, inherit_trajectory: bool = True
 ) -> list[dict[str, Any]]:
     """Append the lead's objective to a copy of the pre-routing history."""
     if not isinstance(assignment, str) or not assignment.strip():
         raise ValueError("Expected a nonempty assignment")
+    if not isinstance(inherit_trajectory, bool):
+        raise ValueError("Expected a boolean inherit_trajectory")
+    guidance = (
+        "Put the work in your messages or tool actions. The lead receives all visible turns. "
+        "Briefly summarize the outcome and any issues."
+        if inherit_trajectory
+        else "The lead receives only your handback. Include the complete result or blocker "
+        "in summary, with any evidence needed for review."
+    )
     messages = visible_history(history)
-    messages.append({"role": "user", "content": f"{_HANDOFF}\nAssignment: {assignment}"})
+    messages.append({"role": "user", "content": f"{_HANDOFF} {guidance}\nAssignment: {assignment}"})
     return messages
 
 
@@ -91,6 +103,7 @@ def specialist_request(
     request: Mapping[str, Any],
     *,
     assignment: str,
+    inherit_trajectory: bool = True,
     tools: Iterable[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """Fork a Chat or Responses request with explicitly authorized tools plus handback.
@@ -110,12 +123,14 @@ def specialist_request(
             raise ValueError("Expected a function tool in the request format")
         if definition["name"] not in {"switchyard_delegate", HANDBACK}:
             definitions.append(deepcopy(dict(tool)))
-    handback = _handback_tool()
+    handback = _handback_tool(inherit_trajectory)
     definitions.append(
         {"type": "function", "function": handback} if chat else {"type": "function", **handback}
     )
     body: dict[str, Any] = {
-        key: specialist_messages(history, assignment=assignment),
+        key: specialist_messages(
+            history, assignment=assignment, inherit_trajectory=inherit_trajectory
+        ),
         "tools": definitions,
     }
     if not chat and "instructions" in request:

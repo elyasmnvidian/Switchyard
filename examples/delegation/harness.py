@@ -57,11 +57,15 @@ async def execute_work(tool, handlers):
 async def switchyard_delegate(call, allowed, original, args, handlers, turn_limit):
     if not isinstance(args, dict) or args.get("target") not in allowed:
         raise ValueError("Invalid specialist target")
-    if args.keys() != {"target", "assignment"}:
+    if args.keys() - {"inherit_trajectory"} != {"target", "assignment"}:
         raise ValueError("Invalid specialist arguments")
     target = args["target"]
+    inherit = args.get("inherit_trajectory", True)
     fork = specialist_request(
-        original, assignment=args["assignment"], tools=original.get("tools", ())
+        original,
+        assignment=args["assignment"],
+        inherit_trajectory=inherit,
+        tools=original.get("tools", ()),
     )
     start = len(fork["messages"])
     turns = 0
@@ -79,6 +83,8 @@ async def switchyard_delegate(call, allowed, original, args, handlers, turn_limi
             handback = json.loads(tools[0]["function"]["arguments"])
             validate_handback(handback)
             trajectory = visible_history(fork["messages"][start:])
+            if not inherit:
+                return {"target": target, **handback, "shown_to_user": False}, trajectory
             # Show only text delivered with or immediately before a successful handback.
             text = trajectory[-1].get("content")
             if not text and len(trajectory) > 1 and trajectory[-2]["role"] == "assistant":
@@ -167,7 +173,8 @@ async def run(prompt, provider=complete, *, work_tools=(), specialist_turn_limit
                 call, allowed, original, args, handlers, specialist_turn_limit
             )
             results.append(tool_result(tool, receipt))
-            forks.append((tool["id"], receipt["target"], trajectory))
+            if args.get("inherit_trajectory", True):
+                forks.append((tool["id"], receipt["target"], trajectory))
         history = merge_forks(history, answer, results, forks)
     raise RuntimeError("Turn limit reached")
 
